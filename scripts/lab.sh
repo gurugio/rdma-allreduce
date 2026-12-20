@@ -16,12 +16,15 @@ need() { command -v "$1" >/dev/null 2>&1 || die "missing '$1' ($2)"; }
 
 # ---------------------------------------------------------------- check
 cmd_check() {
+    # 실험에 필요한 패키지 설치: qemu
     need qemu-system-x86_64 "sudo apt install qemu-system-x86"
     need qemu-img           "sudo apt install qemu-utils"
     need genisoimage        "sudo apt install genisoimage"
     need ssh                "sudo apt install openssh-client"
     need ssh-keygen         "sudo apt install openssh-client"
     need curl               "sudo apt install curl"
+
+    # kvm 드라이버 동작 확인
     [[ -r /dev/kvm && -w /dev/kvm ]] || die "no access to /dev/kvm (sudo usermod -aG kvm \$USER, then log in again)"
 
     local need_mb=$((NODES * MEM_MB)) avail_mb
@@ -42,20 +45,37 @@ cmd_check() {
 # ---------------------------------------------------------------- prepare
 b64() { base64 -w0 "$1"; }
 
+#
+# Cloud init seed ISO 파일 생성: e.g. .vm/node1/seed.iso
+# Ubuntu Cloud 이미지를 사용하므로 VM이 처음 부팅할때 호스트명이나 ssh 키 등의 초기 설정을 VM에 넣어줄 방법이 필요함.
+# Qemu가 처음 부팅하는 VM이라면 seed.iso를 읽어서 초기 설정을 가져옴. 
+# 설정을 바꿨으면 instance-id를 바꿔야 새로운 설정을 셋팅함.
+#
 write_seed() {
     local i="$1" dir pub priv hosts_lines="" j
     dir=$(node_dir "$i")
     pub=$(cat "$SSH_KEY.pub")
+
+    # hosts: 모든 VM의 호스트 이름과 IP를 저장해서 서로 통신할 수 있게함 
     for ((j = 1; j <= NODES; j++)); do
         hosts_lines+="$(node_ip "$j") $(node_name "$j")"$'\n'
     done
     printf '%s' "$hosts_lines" > "$dir/hosts"
 
+    # meta-data: mandatory
+    # instance-id: 인스턴스를 구분, 새로 생성되는 VM은 같은 호스트이름을 갖더라도 새로운 인스턴스임. 그래서 이름에 초단위로 생성 시간을 붙임
+    # cloud-init 이 처음 보는 인스턴스일때 첫 부팅임을 확인해서 필요한 설정을 하게됨 
+    # local-hostname: 호스트네임은 사용자가 접속할 때 사용하는 것이므로 항상 같은 이름 사용
     cat > "$dir/meta-data" <<EOF
 instance-id: $(node_name "$i")-$(date +%s)
 local-hostname: $(node_name "$i")
 EOF
 
+    # network-config: optional, network setting
+    # Below file creates two ethernet interfaces with fixed config in config.sh
+    # mgmt0: 인터넷 접속, ssh 접속용
+    # data0: 노드간 접속, 외부 접속이 아니므로 고정 IP를 쓰게 만들어서 설정하기 편하게,
+    #        RDMA 통신용 rxe0 인터페이스를 data0 위에 만들게됨
     cat > "$dir/network-config" <<EOF
 version: 2
 ethernets:
@@ -70,6 +90,13 @@ ethernets:
     addresses: [$(node_ip "$i")/24]
 EOF
 
+    # user-data: 반드시 #cloud-config로 시작하는 yaml 포맷, 첫 부팅때 만들 사용자 계정, 패키지, 설정 파일 등
+    # users: 사용자 계정
+    # packages: 설치할 패키지
+    # write_files: 생성할 파일들
+    #   lab/guest/setup-rxe.sh: todo
+    #   lab/guest/rxe-gid.sh: todo
+    # runcmd: 실행할 명령들
     cat > "$dir/user-data" <<EOF
 #cloud-config
 hostname: $(node_name "$i")
@@ -146,6 +173,7 @@ runcmd:
   - [systemctl, enable, --now, rxe.service]
 EOF
 
+    # cidata: volume label
     genisoimage -quiet -output "$dir/seed.iso" -volid cidata -joliet -rock \
         "$dir/user-data" "$dir/meta-data" "$dir/network-config"
 }
